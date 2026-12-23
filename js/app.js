@@ -4,11 +4,12 @@ import { buildExport, buildEncryptedBackup, parseImport } from './archive.js';
 import { SupabaseCloud, syncOnce } from './sync.js';
 import { GoogleDriveBackup, googleTokenGetter, backupName, driveSync } from './backup.js';
 import { makeProvider, ask } from './ai.js';
+import { parseICS, eventsToMeetings, fetchGoogleCalendar } from './calendar.js';
 
 const CFG = window.COS_CONFIG || {};
 const $ = (s) => document.querySelector(s);
 const view = $('#view');
-let store, device, cloud = null, drive = null, driveToken = null, tab = 'today', currentCollection = 'tasks';
+let store, device, cloud = null, drive = null, driveToken = null, calendarToken = null, tab = 'today', currentCollection = 'tasks';
 
 // ---------- tiny DOM helper (text is always set as text, never as HTML) ----------
 function h(tag, attrs = {}, ...kids) {
@@ -57,6 +58,7 @@ async function start() {
     const s = h('script', { src: 'https://accounts.google.com/gsi/client', async: true }); document.head.append(s);
     driveToken = googleTokenGetter(CFG.googleClientId);
     drive = new GoogleDriveBackup({ getToken: driveToken });
+    calendarToken = googleTokenGetter(CFG.googleClientId, 'https://www.googleapis.com/auth/calendar.readonly', 'select_account');
   }
   store.onChange(() => { updateApprovalCount(); if (!syncing) scheduleSync(); });
   window.addEventListener('online', () => scheduleSync(0));
@@ -274,7 +276,41 @@ async function viewApprovals() {
 // ---------- settings: account, backups, export/import, AI, restore test ----------
 async function viewSettings() {
   view.append(h('h1', {}, 'Settings'));
-  await accountCard(); await backupCard(); await archiveCard(); await aiCard(); await restoreTestCard(); deviceCard();
+  await calendarCard(); await accountCard(); await backupCard(); await archiveCard(); await aiCard(); await restoreTestCard(); deviceCard();
+}
+
+async function importEvents(events, source) {
+  const existing = new Map((await store.allRecords()).filter((r) => r.collection === 'meetings').map((r) => [r.id, r]));
+  const recs = eventsToMeetings(events, existing, device, source);
+  await store.putRecords(recs);
+  await store.meta('lastCalendarImport', new Date().toISOString());
+  return { found: events.length, saved: recs.length };
+}
+
+async function calendarCard() {
+  const c = h('div', { class: 'card' }, h('h2', {}, 'Calendar: bring in your meetings'));
+  const out = h('div', { class: 'muted answer' });
+  const last = await store.meta('lastCalendarImport');
+  c.append(h('p', { class: 'muted' }, 'Copies your meetings into Meetings, from 30 days ago to 90 days ahead. Importing again updates them without duplicates. Last import: ', last ? when(last) : 'never'),
+    h('div', { class: 'row' },
+      h('button', { class: 'btn', disabled: !calendarToken, onclick: async () => {
+        out.textContent = 'Reading Google Calendar…';
+        try {
+          const now = Date.now();
+          const events = await fetchGoogleCalendar(await calendarToken(), { from: new Date(now - 30 * 864e5), to: new Date(now + 90 * 864e5) });
+          const r = await importEvents(events, 'google');
+          out.textContent = `${r.found} meetings found, ${r.saved} new or updated. They are under Records > Meetings and on Today.`;
+        } catch (e) { out.textContent = e.message; }
+      } }, 'Import from Google Calendar'),
+      h('button', { class: 'btn alt', onclick: async () => {
+        const got = await readFileInput('.ics,text/calendar'); if (!got) return;
+        try {
+          const r = await importEvents(parseICS(new TextDecoder().decode(got.bytes)), 'file:' + got.file.name);
+          out.textContent = `${r.found} meetings found in ${got.file.name}, ${r.saved} new or updated.`;
+        } catch (e) { out.textContent = 'Could not read that calendar file: ' + e.message; }
+      } }, 'Import a calendar file (.ics)')),
+    h('p', { class: 'muted' }, 'Outlook: File > Save Calendar gives an .ics file. Google Calendar: Settings > Import & export > Export.'), out);
+  view.append(c);
 }
 
 async function accountCard() {
