@@ -30,6 +30,7 @@ function download(bytes, name, type = 'application/zip') {
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 const today = () => new Date().toISOString().slice(0, 10);
+const when = (iso) => (iso ? new Date(iso).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : null);
 const days = (iso) => (iso ? Math.floor((Date.now() - new Date(iso).getTime()) / 86400000) : Infinity);
 
 async function readFileInput(accept) {
@@ -294,7 +295,7 @@ async function accountCard() {
         catch (e) { toast('That code did not work. ' + e.message); } } }, 'Sign in')));
     return;
   }
-  c.append(h('p', {}, 'Signed in as ', h('b', {}, cloud.session.user?.email || 'you'), '. Last sync: ', (await store.meta('lastSync'))?.replace('T', ' ').slice(0, 16) || 'not yet'),
+  c.append(h('p', {}, 'Signed in as ', h('b', {}, cloud.session.user?.email || 'you'), '. Last sync: ', when(await store.meta('lastSync')) || 'not yet'),
     h('div', { class: 'row' }, h('button', { class: 'btn', onclick: () => scheduleSync(0) }, 'Sync now'),
       h('button', { class: 'btn alt', onclick: async () => { await store.secret('session', null); cloud.session = null; setStatus('Not signed in', 'warn'); render(); } }, 'Sign out')));
 }
@@ -306,7 +307,7 @@ async function backupCard() {
   const hasPass = !!(await store.secret('backupPass'));
   const last = await store.meta('lastBackup');
   c.append(h('p', { class: 'muted' }, 'Everything is encrypted on this device with your passphrase before it reaches Drive, in a folder called “Chief of Staff backups”. Use the same passphrase on your iPhone and laptop, and they keep in step through that folder. The app also keeps 30 daily backups plus one a month for 12 months.'),
-    h('p', {}, 'Last sync: ', (await store.meta('lastDriveSync'))?.replace('T', ' ').slice(0, 16) || 'never', ' · Last backup: ', last ? last.replace('T', ' ').slice(0, 16) : 'never'));
+    h('p', {}, 'Last sync: ', when(await store.meta('lastDriveSync')) || 'never', ' · Last backup: ', last ? when(last) : 'never'));
   if (!hasPass) {
     const p1 = h('input', { type: 'password', autocomplete: 'new-password' }), p2 = h('input', { type: 'password', autocomplete: 'new-password' });
     c.append(h('label', {}, 'Choose a backup passphrase (at least 10 characters). Write it down: without it a backup cannot be opened.'), p1,

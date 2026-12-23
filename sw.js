@@ -1,6 +1,6 @@
 // Offline support: the app's own files are cached, so it opens with no connection.
 // Calls to the database, Google Drive and the AI provider always go to the network.
-const VERSION = 'cos-v3';
+const VERSION = 'cos-v4';
 const SHELL = ['./', 'index.html', 'styles.css', 'config.js', 'manifest.webmanifest',
   'js/app.js', 'js/db.js', 'js/records.js', 'js/archive.js', 'js/zip.js', 'js/crypto.js', 'js/sync.js', 'js/backup.js', 'js/ai.js',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
