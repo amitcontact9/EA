@@ -30,6 +30,13 @@ export const COLLECTIONS = {
   notes: { label: 'Notes', title: 'title', fields: [
     ['title', 'text', 'Title'], ['body', 'textarea', 'Note'], ['tags', 'text', 'Tags']] },
   preferences: { label: 'Preferences', title: 'text', fields: [['text', 'textarea', 'How you want things done']] },
+  emails: { label: 'Email', title: 'subject', fields: [
+    ['subject', 'text', 'Subject'], ['from', 'text', 'From'], ['date', 'datetime-local', 'Received'],
+    ['account', 'text', 'Account'], ['flag', 'text', 'Flag'], ['preview', 'textarea', 'Preview'],
+    ['link', 'url', 'Open in Gmail'], ['notes', 'textarea', 'Your notes']] },
+  connections: { label: 'Accounts', hidden: true, title: 'email', fields: [
+    ['email', 'text', 'Account'], ['kind', 'text', 'Kind'], ['calendar', 'checkbox', 'Calendar'],
+    ['mail', 'checkbox', 'Mail'], ['files', 'checkbox', 'Files']] },
   documents: { label: 'Documents', title: 'title', fields: [
     ['title', 'text', 'Title'], ['kind', 'text', 'Kind'], ['source_url', 'url', 'Original link'],
     ['notes', 'textarea', 'Notes']] },

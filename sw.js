@@ -1,8 +1,8 @@
 // Offline support: the app's own files are cached, so it opens with no connection.
 // Calls to the database, Google Drive and the AI provider always go to the network.
-const VERSION = 'cos-v7';
+const VERSION = 'cos-v9';
 const SHELL = ['./', 'index.html', 'styles.css', 'config.js', 'manifest.webmanifest',
-  'js/app.js', 'js/db.js', 'js/records.js', 'js/archive.js', 'js/zip.js', 'js/crypto.js', 'js/sync.js', 'js/backup.js', 'js/ai.js', 'js/calendar.js', 'js/office.js',
+  'js/app.js', 'js/db.js', 'js/records.js', 'js/archive.js', 'js/zip.js', 'js/crypto.js', 'js/sync.js', 'js/backup.js', 'js/ai.js', 'js/calendar.js', 'js/office.js', 'js/sources.js', 'js/lock.js',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png'];
 self.addEventListener('install', (e) => e.waitUntil(caches.open(VERSION).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener('activate', (e) => e.waitUntil(caches.keys()

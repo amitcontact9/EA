@@ -72,22 +72,22 @@ export class GoogleDriveBackup {
 }
 
 /** Browser helper: gets a Google access token with Google's own sign-in window. */
-export function googleTokenGetter(clientId, scope = 'https://www.googleapis.com/auth/drive.file', prompt = '') {
-  let token = null, expires = 0, client = null;
+export function googleTokenGetter(clientId, scope = 'https://www.googleapis.com/auth/drive.file', prompt = '', { hint = '', saved = null, onToken = null } = {}) {
+  let token = saved?.token || null, expires = saved?.expires || 0, client = null;
   const get = () => new Promise((resolve, reject) => {
     if (get.hasToken()) return resolve(token);
     const g = globalThis.google?.accounts?.oauth2;
     if (!g) return reject(new Error('Google sign-in is still loading. Try again in a moment.'));
-    const timer = setTimeout(() => reject(new Error('Google sign-in window did not finish. Tap Sync now to try again.')), 120000);
-    client ||= g.initTokenClient({ client_id: clientId, scope, callback: () => {} });
+    const timer = setTimeout(() => reject(new Error('Google sign-in window did not finish. Tap the button again to retry.')), 120000);
+    client ||= g.initTokenClient({ client_id: clientId, scope, callback: () => {}, ...(hint ? { login_hint: hint } : {}) });
     client.callback = (r) => {
       clearTimeout(timer);
       if (r.error) return reject(new Error('Google sign-in was not completed'));
-      token = r.access_token; expires = Date.now() + r.expires_in * 1000; resolve(token);
+      token = r.access_token; expires = Date.now() + r.expires_in * 1000; onToken?.({ token, expires }); resolve(token);
     };
     client.error_callback = (e) => { clearTimeout(timer); reject(new Error(e?.type === 'popup_failed_to_open'
-      ? 'Your browser blocked Google\'s sign-in window. Allow pop-ups for this site, then tap Sync now.'
-      : 'Google sign-in window was closed. Tap Sync now to try again.')); };
+      ? 'Your browser blocked Google\'s sign-in window. Allow pop-ups for this site, then tap the button again.'
+      : 'Google sign-in window was closed. Tap the button again to retry.')); };
     client.requestAccessToken({ prompt: token ? '' : prompt });
   });
   // Only a tap may open Google's window; automatic syncs use a token we already have.

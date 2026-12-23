@@ -1,5 +1,7 @@
 import { openDb, clean } from './db.js';
 import { COLLECTIONS, makeRecord, touch, tombstone, mergeInto } from './records.js';
+import { scopeFor, whoAmI, refreshAccount, mailToRecords, fileRecordId } from './sources.js';
+import { AppLock, validPin } from './lock.js';
 import { buildExport, buildEncryptedBackup, parseImport } from './archive.js';
 import { SupabaseCloud, syncOnce } from './sync.js';
 import { GoogleDriveBackup, googleTokenGetter, backupName, driveSync } from './backup.js';
@@ -10,7 +12,7 @@ import { readXlsx, readDocx, sheetsToText, extractSales } from './office.js';
 const CFG = window.COS_CONFIG || {};
 const $ = (s) => document.querySelector(s);
 const view = $('#view');
-let store, device, cloud = null, drive = null, driveToken = null, calendarToken = null, tab = 'today', currentCollection = 'tasks';
+let lock, hiddenAt = 0, store, device, cloud = null, drive = null, driveToken = null, calendarToken = null, tab = 'today', currentCollection = 'tasks';
 
 // ---------- tiny DOM helper (text is always set as text, never as HTML) ----------
 function h(tag, attrs = {}, ...kids) {
@@ -52,6 +54,8 @@ async function start() {
   store = await openDb();
   device = (await store.meta('device')) || crypto.randomUUID();
   await store.meta('device', device);
+  lock = new AppLock((k, v) => (v === undefined ? store.secret(k) : store.secret(k, v)));
+  if (await lock.enabled()) await showLock();
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => go(b.dataset.tab)));
   await connectCloud();
@@ -64,8 +68,14 @@ async function start() {
   store.onChange(() => { updateApprovalCount(); if (!syncing) scheduleSync(); });
   window.addEventListener('online', () => scheduleSync(0));
   window.addEventListener('offline', () => setStatus('Offline: saved on this device', 'warn'));
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleSync(0); });
+  document.addEventListener('visibilitychange', async () => {
+    if (document.hidden) { hiddenAt = Date.now(); return; }
+    // away for more than 5 minutes: ask for the PIN or Face ID again
+    if (hiddenAt && Date.now() - hiddenAt > 5 * 60000 && await lock.enabled()) await showLock();
+    scheduleSync(0);
+  });
   setInterval(() => scheduleSync(0), 120000);
+  setTimeout(() => refreshAll(), 4000); setInterval(() => refreshAll(), 15 * 60000);
   updateApprovalCount();
   go('today');
   scheduleSync(0);
@@ -140,7 +150,9 @@ async function viewToday() {
 
   const snaps = of('sales').sort((a, b) => ((a.data.date || '') < (b.data.date || '') ? 1 : -1));
   view.append(h('div', { class: 'row', style: 'justify-content:space-between' }, h('h1', {}, 'Today'),
-    h('button', { class: 'btn', onclick: uploadFile }, 'Upload Excel, Word or PDF')));
+    h('div', { class: 'row' }, h('button', { class: 'btn alt', onclick: () => editRecord('meetings', null) }, '+ Meeting'),
+      h('button', { class: 'btn alt', onclick: () => editRecord('tasks', null) }, '+ Task'),
+      h('button', { class: 'btn', onclick: uploadFile }, 'Upload Excel, Word or PDF'))));
   if (snaps.length) {
     const d = snaps[0].data, u = d.unit ? ' ' + d.unit : '';
     const f = (v) => (v === '' || v == null ? '—' : Number(v).toLocaleString('en-IN') + u);
@@ -159,6 +171,16 @@ async function viewToday() {
     h('b', {}, 'Backups: '), days(lastBackup) > 2 ? `the last cloud-drive backup was ${lastBackup ? days(lastBackup) + ' days ago' : 'never made'}. ` : '',
     days(lastExport) > 30 ? `The last laptop export was ${lastExport ? days(lastExport) + ' days ago' : 'never made'}.` : '',
     ' ', h('button', { class: 'btn alt', onclick: () => go('settings') }, 'Open backups')));
+  const conns = of('connections');
+  if (conns.length) {
+    await primeTokens(conns);
+    const stale = []; for (const c of conns) if (!tokenFor(c).hasToken()) stale.push(c.data.email);
+    if (stale.length) view.append(h('div', { class: 'card' }, h('b', {}, 'Accounts: '), `${stale.join(', ')} ${stale.length > 1 ? 'need' : 'needs'} a tap to bring in new mail, meetings and files. `,
+      h('button', { class: 'btn alt', onclick: () => go('settings') }, 'Open accounts')));
+  }
+  const since = new Date(Date.now() - 2 * 864e5).toISOString().slice(0, 16);
+  const mail = of('emails').filter((r) => r.data.date >= since && r.data.flag).sort((a, b) => (a.data.date < b.data.date ? 1 : -1));
+  section('New mail, last 2 days', mail.slice(0, 6), 'emails', (r) => [r.data.subject, [r.data.from.replace(/<.*>/, '').trim(), r.data.date.slice(5).replace('T', ' ')].join(' · ')]);
   section('Due now', dueTasks, 'tasks', (r) => [r.data.title, (r.data.due < t ? 'overdue · ' : '') + (r.data.due || '')]);
   section('Next meetings', nextMeetings.slice(0, 5), 'meetings', (r) => [r.data.title, (r.data.date || '').replace('T', ' ') + (r.data.with ? ' · ' + r.data.with : '')]);
   section('Open actions', openActions.slice(0, 8), 'actions', (r) => [r.data.title, [r.data.owner, r.data.due].filter(Boolean).join(' · ')]);
@@ -218,7 +240,7 @@ async function reviewSales(sheets, fileName) {
 
 async function viewRecords() {
   view.append(h('h1', {}, 'Records'),
-    h('div', { class: 'chips' }, Object.entries(COLLECTIONS).map(([k, c]) =>
+    h('div', { class: 'chips' }, Object.entries(COLLECTIONS).filter(([, c]) => !c.hidden).map(([k, c]) =>
       h('button', { class: 'chip' + (k === currentCollection ? ' on' : ''), onclick: () => { currentCollection = k; render(); } }, c.label))));
   const c = COLLECTIONS[currentCollection];
   const search = h('input', { placeholder: 'Search ' + c.label.toLowerCase(), type: 'search' });
@@ -249,6 +271,8 @@ async function editRecord(collection, rec) {
     el.value = rec?.data[key] ?? '';
     inputs[key] = el; form.append(h('label', {}, label), el);
   }
+  if (collection === 'emails' && rec?.data.link?.startsWith('https://mail.google.com/')) form.append(h('div', { class: 'row', style: 'margin-top:8px' },
+    h('button', { class: 'btn alt', onclick: () => window.open(rec.data.link, '_blank', 'noopener') }, 'Open in Gmail')));
   let fileBytes = null, fileMeta = null;
   if (collection === 'documents') {
     const info = h('div', { class: 'muted' }, rec?.data.file_path ? 'File: ' + rec.data.file_path : 'No file attached');
@@ -310,12 +334,12 @@ async function viewAsk() {
 
 async function viewApprovals() {
   const list = await approvals();
-  view.append(h('h1', {}, 'Approvals'), h('p', { class: 'muted' }, 'Changes the AI suggested. Nothing is applied until you approve it.'));
+  view.append(h('h1', {}, 'Approvals'), h('p', { class: 'muted' }, 'Changes suggested by the AI, or figures found in files from your accounts. Nothing is applied until you approve it.'));
   if (!list.length) return view.append(h('div', { class: 'card muted' }, 'Nothing waiting.'));
   for (const [i, p] of list.entries()) {
     const existing = p.action === 'update' ? await store.getRecord(p.id) : null;
-    const what = p.action === 'create' ? `New ${(COLLECTIONS[p.collection]?.label || p.collection).toLowerCase().replace(/s$/, '')}`
-      : existing ? `Change “${existing.data[COLLECTIONS[existing.collection].title] || existing.id}”` : 'Change to a record that no longer exists';
+    const what = (p.from ? p.from + ': ' : '') + (p.action === 'create' ? `New ${(COLLECTIONS[p.collection]?.label || p.collection).toLowerCase().replace(/s$/, '')}`
+      : existing ? `Change “${existing.data[COLLECTIONS[existing.collection].title] || existing.id}”` : 'Change to a record that no longer exists');
     view.append(h('div', { class: 'card' }, h('b', {}, what),
       h('div', { class: 'muted answer' }, Object.entries(p.data).map(([k, v]) => `${k}: ${v}`).join('\n')),
       h('div', { class: 'row', style: 'margin-top:8px' },
@@ -330,7 +354,7 @@ async function viewApprovals() {
 // ---------- settings: account, backups, export/import, AI, restore test ----------
 async function viewSettings() {
   view.append(h('h1', {}, 'Settings'));
-  await calendarCard(); await accountCard(); await backupCard(); await archiveCard(); await aiCard(); await restoreTestCard(); deviceCard();
+  await lockCard(); await accountsCard(); await calendarCard(); await accountCard(); await backupCard(); await archiveCard(); await aiCard(); await restoreTestCard(); deviceCard();
 }
 
 async function importEvents(events, source) {
@@ -341,26 +365,204 @@ async function importEvents(events, source) {
   return { found: events.length, saved: recs.length };
 }
 
+
+// ---------- connected accounts: calendars, mail and files from each Google account you add ----------
+const tokens = new Map();
+const mkGetter = (conn, saved) => googleTokenGetter(CFG.googleClientId, scopeFor(conn.data), '', { hint: conn.data.email, saved, onToken: (t) => store.secret('tok:' + conn.id, t) });
+function tokenFor(conn) { if (!tokens.has(conn.id)) tokens.set(conn.id, mkGetter(conn)); return tokens.get(conn.id); }
+// Google sign-ins last about an hour; one saved on this device is reused until then, so reopening the app needs no tap.
+async function primeTokens(conns) {
+  for (const c of conns) {
+    if (tokens.get(c.id)?.hasToken()) continue;
+    const t = await store.secret('tok:' + c.id);
+    if (t && t.expires > Date.now() + 60000) tokens.set(c.id, mkGetter(c, t));
+  }
+}
+
+const handlers = {
+  async meetings(events, source, calendars) { const r = await importEvents(events, source); return `${r.found} meetings from ${calendars.length} calendar${calendars.length === 1 ? '' : 's'}`; },
+  async mail(msgs, account) {
+    const existing = new Map((await store.allRecords()).filter((r) => r.collection === 'emails').map((r) => [r.id, r]));
+    const recs = mailToRecords(msgs, account, existing, device);
+    // keep the list light: mail older than 30 days drops off (your own notes on it stay)
+    const old = new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 16);
+    for (const r of existing.values()) if (!r.deleted && r.data.account === account && r.data.date < old && !r.data.notes) recs.push(tombstone(r, device));
+    await store.putRecords(recs);
+    return `${msgs.length} recent emails`;
+  },
+  async files(files, account, download) {
+    const all = new Map((await store.allRecords()).map((r) => [r.id, r]));
+    let added = 0, figures = 0;
+    for (const f of files) {
+      const id = fileRecordId(account, f), old = all.get(id);
+      if (old && !old.deleted && old.data.modified === f.modifiedTime) continue;
+      let bytes; try { bytes = await download(f); } catch { continue; }
+      let text = '', sheets = null;
+      try {
+        if (f.ext === 'xlsx') { sheets = await readXlsx(bytes); text = sheetsToText(sheets); }
+        else if (f.ext === 'docx') text = (await readDocx(bytes)).slice(0, 20000);
+        else if (f.ext === 'csv' || f.ext === 'txt') text = new TextDecoder().decode(bytes).slice(0, 20000);
+      } catch { /* kept, just not read */ }
+      const name = f.name + (f.mimeType.startsWith('application/vnd.google-apps') ? '.' + f.ext : '');
+      const path = `documents/${id}-${name.replace(/[^\w.\- ]+/g, '_')}`;
+      const mime = { xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', pdf: 'application/pdf', csv: 'text/csv', txt: 'text/plain' }[f.ext];
+      await store.putFile(path, bytes, mime);
+      const data = { title: name, kind: f.ext.toUpperCase(), file_path: path, mime, text, source_url: f.webViewLink || '', account, modified: f.modifiedTime,
+        notes: 'From Google Drive (' + account + ')' + (text ? '; readable text saved.' : '.') };
+      const now = new Date().toISOString();
+      await store.putRecords([{ id, collection: 'documents', data, created_at: old?.created_at || now, updated_at: now, deleted: false, device }]);
+      added++;
+      if (sheets) {
+        const { figures: fig } = extractSales(sheets);
+        if (Object.keys(fig).some((k) => k !== 'date')) {
+          await setApprovals([...(await approvals()), { action: 'create', collection: 'sales', from: name, at: now,
+            data: { ...fig, date: fig.date || today(), source: name } }]);
+          figures++;
+        }
+      }
+    }
+    return `${files.length} recent files, ${added} new or changed` + (figures ? `, sales figures in ${figures} waiting in Approvals` : '');
+  },
+};
+
+async function refreshOne(conn, { fromTap = false } = {}) {
+  const g = tokenFor(conn);
+  if (!fromTap && !g.hasToken()) return { needsTap: true };
+  const token = await g();
+  const result = await refreshAccount({ email: conn.data.email, sources: conn.data }, token, handlers);
+  const at = new Date().toISOString();
+  await store.meta('acct:' + conn.id, { at, result });
+  return { result, at };
+}
+let refreshing = false;
+async function refreshAll() {
+  if (refreshing || !CFG.googleClientId || !navigator.onLine) return;
+  refreshing = true;
+  try {
+    const conns = await store.live('connections'); await primeTokens(conns);
+    for (const c of conns) { try { await refreshOne(c); } catch (e) { await store.meta('acct:' + c.id, { at: new Date().toISOString(), error: e.message }); } }
+  } finally { refreshing = false; }
+  if (tab === 'today') render();
+}
+
+async function accountsCard() {
+  const c = h('div', { class: 'card' }, h('h2', {}, 'Connected accounts'),
+    h('p', { class: 'muted' }, 'Add each Google account once. The app then brings in its meetings (all calendars), recent mail (last 7 days, no promotions) and recent Excel, Word, PDF and Google files (last 14 days) when you open it and every 15 minutes. Read-only: it never sends, changes or deletes anything in your accounts. Sales figures found in files wait in Approvals.'));
+  const out = h('div', { class: 'muted answer' });
+  const conns = await store.live('connections'); await primeTokens(conns);
+  for (const conn of conns) {
+    const st = (await store.meta('acct:' + conn.id)) || {};
+    const what = ['calendar', 'mail', 'files'].filter((k) => conn.data[k]).map((k) => ({ calendar: 'meetings', mail: 'mail', files: 'files' }[k])).join(', ');
+    const live = tokenFor(conn).hasToken();
+    const line = st.error ? 'Last try: ' + st.error : st.at ? 'Updated ' + when(st.at) + ': ' + Object.values(st.result || {}).join('; ') : 'Not read yet on this device.';
+    c.append(h('div', { class: 'item' },
+      h('span', {}, h('b', {}, conn.data.email), h('div', { class: 'muted' }, what + (live ? ' · signed in' : ' · tap Refresh to sign in on this device')), h('div', { class: 'muted' }, line)),
+      h('span', { class: 'row' },
+        h('button', { class: 'btn', onclick: async () => {
+          out.textContent = 'Reading ' + conn.data.email + '…';
+          try { const r = await refreshOne(conn, { fromTap: true }); out.textContent = conn.data.email + ': ' + Object.values(r.result).join('; ') + '.'; }
+          catch (e) { await store.meta('acct:' + conn.id, { at: new Date().toISOString(), error: e.message }); out.textContent = e.message; }
+          render();
+        } }, 'Refresh'),
+        h('button', { class: 'btn alt', onclick: async () => {
+          if (!confirm(`Remove ${conn.data.email}? What it already brought in stays; nothing new comes from it.`)) return;
+          await store.putRecords([tombstone(conn, device)]); await store.secret('tok:' + conn.id, null); tokens.delete(conn.id); render();
+        } }, 'Remove'))));
+  }
+  const boxes = { calendar: h('input', { type: 'checkbox', checked: true }), mail: h('input', { type: 'checkbox', checked: true }), files: h('input', { type: 'checkbox', checked: true }) };
+  c.append(h('h3', {}, 'Add a Google account'),
+    h('div', { class: 'row' }, ...Object.entries({ calendar: 'Meetings', mail: 'Mail', files: 'Files' }).map(([k, l]) => h('label', { class: 'row', style: 'gap:4px' }, boxes[k], l))),
+    h('button', { class: 'btn', disabled: !CFG.googleClientId, onclick: async () => {
+      const src = Object.fromEntries(Object.entries(boxes).map(([k, b]) => [k, b.checked]));
+      if (!Object.values(src).some(Boolean)) return toast('Tick at least one of Meetings, Mail or Files');
+      out.textContent = 'Opening Google… pick the account to add.';
+      let saved = null;
+      try {
+        const g = googleTokenGetter(CFG.googleClientId, scopeFor(src), 'select_account consent', { onToken: (t) => (saved = t) });
+        const token = await g(); const email = await whoAmI(token);
+        const dup = conns.find((x) => x.data.email.toLowerCase() === email.toLowerCase());
+        const rec = dup ? touch(dup, { ...src }, device) : makeRecord('connections', { email, kind: 'Google', ...src }, device);
+        await store.putRecords([rec]); await store.secret('tok:' + rec.id, saved);
+        tokens.set(rec.id, mkGetter(rec, saved));
+        out.textContent = 'Added ' + email + '. Reading it now…';
+        const r = await refreshOne(rec);
+        out.textContent = email + ': ' + Object.values(r.result).join('; ') + '.';
+      } catch (e) { out.textContent = e.message; }
+      setTimeout(render, 2500);
+    } }, 'Add account'),
+    h('h3', {}, 'Outlook and work email'),
+    h('p', { class: 'muted' }, 'Outlook.com calendar: in Outlook on the web, open Settings > Calendar > Shared calendars > Publish a calendar, and copy the ICS link. Then in Google Calendar, tap + next to Other calendars > From URL and paste it. It then comes in with that Google account. Work (company) calendar: export an .ics file and use Import a calendar file below, if your company allows it.'),
+    out);
+  view.append(c);
+}
+
+
+// ---------- app lock ----------
+let lockShown = null;
+function showLock() {
+  if (lockShown) return lockShown;
+  document.body.classList.add('locked');
+  lockShown = new Promise(async (resolve) => {
+    const st = await lock.settings();
+    const msg = h('div', { class: 'msg' });
+    const pin = h('input', { type: 'password', inputmode: 'numeric', autocomplete: 'off', maxlength: '8', placeholder: 'PIN' });
+    const done = () => { box.remove(); document.body.classList.remove('locked'); lockShown = null; resolve(); };
+    const tryPin = async () => {
+      const r = await lock.checkPin(pin.value); pin.value = '';
+      if (r.ok) return done();
+      msg.textContent = r.wait ? `Too many wrong tries. Try again in ${r.wait} seconds.` : 'That PIN is not right.';
+    };
+    pin.addEventListener('keydown', (e) => { if (e.key === 'Enter') tryPin(); });
+    const bio = async () => { try { if (await lock.verifyBio()) done(); } catch { msg.textContent = 'Face ID or Touch ID did not finish. Use your PIN, or try again.'; } };
+    const box = h('div', { class: 'lock' }, h('h1', {}, 'Chief of Staff'), h('div', {}, 'Locked'),
+      st?.bio ? h('button', { class: 'btn alt', onclick: bio }, 'Unlock with Face ID / Touch ID') : '',
+      pin, h('button', { class: 'btn', onclick: tryPin }, 'Unlock'), msg,
+      h('a', { href: '#', onclick: async (e) => {
+        e.preventDefault();
+        if (!confirmTyped('Forgot your PIN? This erases the copy on this device, including the saved passphrase and sign-ins. Your Google Drive copy and backups stay safe, and you get your records back by entering your passphrase and tapping Sync now.', 'RESET')) return;
+        await store.clearAll(); await store.clearSecrets(); location.reload();
+      } }, 'Forgot PIN?'));
+    document.body.append(box);
+    if (st?.bio) bio(); else pin.focus();
+  });
+  return lockShown;
+}
+
+async function lockCard() {
+  const c = h('div', { class: 'card' }, h('h2', {}, 'App lock'));
+  const out = h('div', { class: 'muted answer' });
+  const st = await lock.settings(), bioOk = await AppLock.bioAvailable();
+  const p1 = h('input', { type: 'password', inputmode: 'numeric', maxlength: '8', autocomplete: 'off', placeholder: st ? 'New PIN' : 'PIN, 4 to 8 digits' });
+  const p2 = h('input', { type: 'password', inputmode: 'numeric', maxlength: '8', autocomplete: 'off', placeholder: 'Same PIN again' });
+  const save = h('button', { class: 'btn', onclick: async () => {
+    if (!validPin(p1.value)) return (out.textContent = 'Use 4 to 8 digits.');
+    if (p1.value !== p2.value) return (out.textContent = 'The two PINs are different.');
+    await lock.setPin(p1.value); toast(st ? 'PIN changed' : 'App lock is on'); render();
+  } }, st ? 'Change PIN' : 'Turn on app lock');
+  c.append(h('p', { class: 'muted' }, st
+    ? `On for this device${st.bio ? ', with Face ID / Touch ID' : ''}. The app asks when it opens and after 5 minutes away. Set it on each device you use.`
+    : 'Ask for a PIN, or Face ID / Touch ID, each time the app opens on this device. It keeps out someone who picks up your unlocked phone or laptop. Set it on each device.'),
+    p1, p2, h('div', { class: 'row', style: 'margin-top:8px' }, save,
+      st && bioOk ? h('button', { class: 'btn alt', onclick: async () => {
+        try { if (st.bio) { await lock.removeBio(); toast('Face ID / Touch ID is off'); } else { await lock.enrollBio(); toast('Face ID / Touch ID is on'); } render(); }
+        catch (e) { out.textContent = 'Face ID / Touch ID was not set up: ' + (e.message || 'cancelled'); }
+      } }, st.bio ? 'Turn off Face ID / Touch ID' : 'Use Face ID / Touch ID') : '',
+      st ? h('button', { class: 'btn alt', onclick: () => showLock() }, 'Lock now') : '',
+      st ? h('button', { class: 'btn alt', onclick: async () => {
+        const v = prompt('Enter your current PIN to turn the app lock off'); if (v == null) return;
+        const r = await lock.checkPin(v); if (!r.ok) return (out.textContent = r.wait ? `Wait ${r.wait} seconds.` : 'That PIN is not right.');
+        await lock.turnOff(); toast('App lock is off'); render();
+      } }, 'Turn off') : ''),
+    !bioOk ? h('p', { class: 'muted' }, 'Face ID / Touch ID is not offered by this browser, so the PIN is used.') : '', out);
+  view.append(c);
+}
+
 async function calendarCard() {
   const c = h('div', { class: 'card' }, h('h2', {}, 'Calendar: bring in your meetings'));
   const out = h('div', { class: 'muted answer' });
   const last = await store.meta('lastCalendarImport');
-  c.append(h('p', { class: 'muted' }, 'Copies your meetings into Meetings, from 30 days ago to 90 days ahead, from every calendar in each Google account you add. Importing again updates them without duplicates. Last import: ', last ? when(last) : 'never',
-      ((await store.meta('calendarAccounts')) || []).length ? ' · Accounts: ' + (await store.meta('calendarAccounts')).join(', ') : ''),
+  c.append(h('p', { class: 'muted' }, 'Google calendars come in through Connected accounts above. For any other calendar, import its .ics file here. Importing again updates meetings without duplicates. Last import: ', last ? when(last) : 'never'),
     h('div', { class: 'row' },
-      ...[['Import from Google Calendar', false], ['Add another Google account', true]].map(([label, another]) =>
-        h('button', { class: another ? 'btn alt' : 'btn', disabled: !calendarToken, onclick: async () => {
-          if (another) calendarToken.reset();
-          out.textContent = 'Reading Google Calendar…';
-          try {
-            const now = Date.now();
-            const r0 = await fetchGoogleCalendar(await calendarToken(), { from: new Date(now - 30 * 864e5), to: new Date(now + 90 * 864e5) });
-            const r = await importEvents(r0.events, 'google');
-            const accts = new Set([...((await store.meta('calendarAccounts')) || []), r0.account].filter(Boolean));
-            await store.meta('calendarAccounts', [...accts]);
-            out.textContent = `${r0.account || 'Google'}: ${r0.calendars.length} calendars, ${r.found} meetings found, ${r.saved} new or updated. They are under Records > Meetings and on Today.`;
-          } catch (e) { out.textContent = e.message; }
-        } }, label)),
       h('button', { class: 'btn alt', onclick: async () => {
         const got = await readFileInput('.ics,text/calendar'); if (!got) return;
         try {

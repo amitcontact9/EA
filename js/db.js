@@ -53,6 +53,7 @@ export class Store {
     }
     await new Promise((res, rej) => { t.oncomplete = res; t.onerror = () => rej(t.error); });
   }
+  async clearSecrets() { await req(this.tx('secrets', 'readwrite').clear()); }
   async clearAll() {
     for (const n of ['records', 'files', 'meta']) await req(this.tx(n, 'readwrite').clear());
     this.emit();

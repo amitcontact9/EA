@@ -38,3 +38,9 @@ textarea { min-height:90px; }
   .card, .tabs, input, select, textarea, .chip, button.btn.alt { background:#132230; }
   .big { color:#8cc8f5; } h2 { color:#8cc8f5; }
 }
+
+.lock { position:fixed; inset:0; z-index:20; background:var(--navy); color:#fff; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; padding:24px; }
+.lock input { max-width:220px; text-align:center; font-size:24px; letter-spacing:6px; }
+.lock .msg { min-height:20px; font-size:14px; color:#ffd7b0; text-align:center; max-width:320px; }
+.lock a { color:#cfe6fb; font-size:13px; }
+body.locked main, body.locked nav.tabs, body.locked .top .status { visibility:hidden; }
