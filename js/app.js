@@ -5,6 +5,7 @@ import { SupabaseCloud, syncOnce } from './sync.js';
 import { GoogleDriveBackup, googleTokenGetter, backupName, driveSync } from './backup.js';
 import { makeProvider, ask } from './ai.js';
 import { parseICS, eventsToMeetings, fetchGoogleCalendar } from './calendar.js';
+import { readXlsx, readDocx, sheetsToText, extractSales } from './office.js';
 
 const CFG = window.COS_CONFIG || {};
 const $ = (s) => document.querySelector(s);
@@ -137,7 +138,18 @@ async function viewToday() {
   const lastBackup = await store.meta('lastBackup');
   const lastExport = await store.meta('lastExport');
 
-  view.append(h('h1', {}, 'Today'),
+  const snaps = of('sales').sort((a, b) => ((a.data.date || '') < (b.data.date || '') ? 1 : -1));
+  view.append(h('div', { class: 'row', style: 'justify-content:space-between' }, h('h1', {}, 'Today'),
+    h('button', { class: 'btn', onclick: uploadFile }, 'Upload Excel, Word or PDF')));
+  if (snaps.length) {
+    const d = snaps[0].data, u = d.unit ? ' ' + d.unit : '';
+    const f = (v) => (v === '' || v == null ? '—' : Number(v).toLocaleString('en-IN') + u);
+    view.append(h('h2', {}, `Business, ${d.date || 'latest'}`), h('div', { class: 'grid' },
+      tile(f(d.sales_today), 'sales today'), tile(f(d.expected), 'expected sales'),
+      tile(d.pending_orders === '' || d.pending_orders == null ? '—' : d.pending_orders, 'pending orders'), tile(f(d.pending_value), 'pending order value')),
+      h('div', { class: 'muted', style: 'margin-top:6px' }, d.source ? 'From ' + d.source : ''));
+  }
+  view.append(
     h('div', { class: 'grid' },
       tile(dueTasks.length, 'tasks due or overdue'), tile(openActions.length, 'open actions'),
       tile(nextMeetings.length, 'meetings ahead'), tile('₹ ' + sum(qualified).toFixed(1) + ' Cr', 'qualified pipeline (open)')));
@@ -160,6 +172,48 @@ function section(title, rows, collection, fmt) {
     const [a, b] = fmt(r);
     return h('div', { class: 'item', onclick: () => editRecord(collection, r) }, h('span', {}, a || '(untitled)'), h('span', { class: 'muted' }, b));
   })));
+}
+
+// ---------- upload: keep the file, read what's in it, offer the sales figures for your check ----------
+async function uploadFile() {
+  const got = await readFileInput('.xlsx,.docx,.pdf,.csv,.txt,.pptx,.jpg,.jpeg,.png'); if (!got) return;
+  const { file, bytes } = got;
+  const name = file.name, ext = name.split('.').pop().toLowerCase();
+  const path = `documents/${Date.now()}-${name.replace(/[^\w.\- ]+/g, '_')}`;
+  const mime = file.type || 'application/octet-stream';
+  let text = '', sheets = null;
+  try {
+    if (ext === 'xlsx') { sheets = await readXlsx(bytes); text = sheetsToText(sheets); }
+    else if (ext === 'docx') text = (await readDocx(bytes)).slice(0, 20000);
+    else if (ext === 'csv' || ext === 'txt') text = new TextDecoder().decode(bytes).slice(0, 20000);
+  } catch (e) { toast('Saved the file, but could not read inside it: ' + e.message, 6000); }
+  await store.putFile(path, bytes, mime);
+  await store.putRecords([makeRecord('documents', { title: name, kind: ext.toUpperCase(), file_path: path, mime, text,
+    notes: text ? 'Readable text saved, so Ask and search can use it.' : (ext === 'pdf' ? 'PDF saved. Its text is not read yet; open it to view.' : '') }, device)]);
+  if (sheets) return reviewSales(sheets, name);
+  toast(text ? `Saved ${name} and read its contents` : `Saved ${name}`); go('records'); currentCollection = 'documents'; render();
+}
+
+async function reviewSales(sheets, fileName) {
+  const { figures, where } = extractSales(sheets);
+  tab = 'records'; currentCollection = 'sales';
+  view.replaceChildren(h('h1', {}, 'Check the figures from ' + fileName));
+  const keys = Object.keys(figures).filter((k) => k !== 'date');
+  view.append(h('div', { class: 'card' }, keys.length
+    ? [h('p', {}, 'I found these in the file. Check them, correct anything, and tap Save. Nothing is saved until you do.'),
+       ...keys.map((k) => h('div', { class: 'muted' }, `${COLLECTIONS.sales.fields.find((f) => f[0] === k)[2]}: ${figures[k]} (from ${where[k]})`))]
+    : h('p', {}, 'I could not find sales figures by name in this file. The file is saved under Documents. You can type the figures below, or use the template in SETUP so the app reads them by itself next time.')));
+  const form = h('div', { class: 'card' }); const inputs = {};
+  for (const [key, type, label] of COLLECTIONS.sales.fields) {
+    const el = type === 'textarea' ? h('textarea', {}) : h('input', { type: type === 'number' ? 'number' : type, step: type === 'number' ? 'any' : null });
+    el.value = key === 'date' ? (figures.date || today()) : key === 'source' ? fileName : (figures[key] ?? '');
+    inputs[key] = el; form.append(h('label', {}, label), el);
+  }
+  view.append(form, h('div', { class: 'row' },
+    h('button', { class: 'btn', onclick: async () => {
+      const data = {}; for (const [k, el] of Object.entries(inputs)) data[k] = el.type === 'number' && el.value !== '' ? Number(el.value) : el.value;
+      await store.putRecords([makeRecord('sales', data, device)]); toast('Saved to Business'); go('today');
+    } }, 'Save'), h('button', { class: 'btn alt', onclick: () => go('today') }, 'Not now')));
 }
 
 async function viewRecords() {
@@ -291,17 +345,22 @@ async function calendarCard() {
   const c = h('div', { class: 'card' }, h('h2', {}, 'Calendar: bring in your meetings'));
   const out = h('div', { class: 'muted answer' });
   const last = await store.meta('lastCalendarImport');
-  c.append(h('p', { class: 'muted' }, 'Copies your meetings into Meetings, from 30 days ago to 90 days ahead. Importing again updates them without duplicates. Last import: ', last ? when(last) : 'never'),
+  c.append(h('p', { class: 'muted' }, 'Copies your meetings into Meetings, from 30 days ago to 90 days ahead, from every calendar in each Google account you add. Importing again updates them without duplicates. Last import: ', last ? when(last) : 'never',
+      ((await store.meta('calendarAccounts')) || []).length ? ' · Accounts: ' + (await store.meta('calendarAccounts')).join(', ') : ''),
     h('div', { class: 'row' },
-      h('button', { class: 'btn', disabled: !calendarToken, onclick: async () => {
-        out.textContent = 'Reading Google Calendar…';
-        try {
-          const now = Date.now();
-          const events = await fetchGoogleCalendar(await calendarToken(), { from: new Date(now - 30 * 864e5), to: new Date(now + 90 * 864e5) });
-          const r = await importEvents(events, 'google');
-          out.textContent = `${r.found} meetings found, ${r.saved} new or updated. They are under Records > Meetings and on Today.`;
-        } catch (e) { out.textContent = e.message; }
-      } }, 'Import from Google Calendar'),
+      ...[['Import from Google Calendar', false], ['Add another Google account', true]].map(([label, another]) =>
+        h('button', { class: another ? 'btn alt' : 'btn', disabled: !calendarToken, onclick: async () => {
+          if (another) calendarToken.reset();
+          out.textContent = 'Reading Google Calendar…';
+          try {
+            const now = Date.now();
+            const r0 = await fetchGoogleCalendar(await calendarToken(), { from: new Date(now - 30 * 864e5), to: new Date(now + 90 * 864e5) });
+            const r = await importEvents(r0.events, 'google');
+            const accts = new Set([...((await store.meta('calendarAccounts')) || []), r0.account].filter(Boolean));
+            await store.meta('calendarAccounts', [...accts]);
+            out.textContent = `${r0.account || 'Google'}: ${r0.calendars.length} calendars, ${r.found} meetings found, ${r.saved} new or updated. They are under Records > Meetings and on Today.`;
+          } catch (e) { out.textContent = e.message; }
+        } }, label)),
       h('button', { class: 'btn alt', onclick: async () => {
         const got = await readFileInput('.ics,text/calendar'); if (!got) return;
         try {

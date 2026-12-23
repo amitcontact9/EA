@@ -2,6 +2,11 @@
 // Conflicts between devices are settled per record: the later updated_at wins (ties: device id order).
 
 export const COLLECTIONS = {
+  sales: { label: 'Business', title: 'date', fields: [
+    ['date', 'date', 'Date'], ['sales_today', 'number', 'Sales today'], ['sales_mtd', 'number', 'Sales this month'],
+    ['expected', 'number', 'Expected sales'], ['pending_orders', 'number', 'Pending orders (count)'],
+    ['pending_value', 'number', 'Pending orders (value)'], ['unit', 'text', 'Unit, e.g. ₹ Cr'],
+    ['source', 'text', 'From file'], ['notes', 'textarea', 'Notes']] },
   tasks: { label: 'Tasks', title: 'title', fields: [
     ['title', 'text', 'Task'], ['due', 'date', 'Due'], ['priority', 'select:High,Medium,Low', 'Priority'],
     ['status', 'select:Open,Waiting,Done', 'Status'], ['notes', 'textarea', 'Notes']] },

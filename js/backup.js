@@ -92,6 +92,8 @@ export function googleTokenGetter(clientId, scope = 'https://www.googleapis.com/
   });
   // Only a tap may open Google's window; automatic syncs use a token we already have.
   get.hasToken = () => !!token && Date.now() < expires - 60000;
+  // Forget the current Google account, so the next call lets you pick another one.
+  get.reset = () => { token = null; expires = 0; };
   return get;
 }
 
