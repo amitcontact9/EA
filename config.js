@@ -4,5 +4,5 @@
 window.COS_CONFIG = {
   supabaseUrl: '',        // e.g. https://abcdefgh.supabase.co
   supabaseAnonKey: '',    // Supabase > Project Settings > API > anon public
-  googleClientId: '',     // Google Cloud > APIs & Services > Credentials > OAuth client ID (Web)
+  googleClientId: '201154514034-71o1ibs3lq85ajo83728f96eonq66bit.apps.googleusercontent.com', // your Chief of Staff Google project (web client)
 };
