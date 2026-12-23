@@ -74,19 +74,26 @@ export class GoogleDriveBackup {
 /** Browser helper: gets a Google access token with Google's own sign-in window. */
 export function googleTokenGetter(clientId) {
   let token = null, expires = 0, client = null;
-  return () => new Promise((resolve, reject) => {
-    if (token && Date.now() < expires - 60000) return resolve(token);
+  const get = () => new Promise((resolve, reject) => {
+    if (get.hasToken()) return resolve(token);
     const g = globalThis.google?.accounts?.oauth2;
     if (!g) return reject(new Error('Google sign-in is still loading. Try again in a moment.'));
+    const timer = setTimeout(() => reject(new Error('Google sign-in window did not finish. Tap Sync now to try again.')), 120000);
     client ||= g.initTokenClient({ client_id: clientId, scope: 'https://www.googleapis.com/auth/drive.file', callback: () => {} });
     client.callback = (r) => {
+      clearTimeout(timer);
       if (r.error) return reject(new Error('Google sign-in was not completed'));
       token = r.access_token; expires = Date.now() + r.expires_in * 1000; resolve(token);
     };
+    client.error_callback = (e) => { clearTimeout(timer); reject(new Error(e?.type === 'popup_failed_to_open'
+      ? 'Your browser blocked Google\'s sign-in window. Allow pop-ups for this site, then tap Sync now.'
+      : 'Google sign-in window was closed. Tap Sync now to try again.')); };
     client.requestAccessToken({ prompt: '' });
   });
+  // Only a tap may open Google's window; automatic syncs use a token we already have.
+  get.hasToken = () => !!token && Date.now() < expires - 60000;
+  return get;
 }
-
 
 /**
  * Keeps this device in step with your other devices through your own Google Drive, at no cost.

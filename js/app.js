@@ -8,7 +8,7 @@ import { makeProvider, ask } from './ai.js';
 const CFG = window.COS_CONFIG || {};
 const $ = (s) => document.querySelector(s);
 const view = $('#view');
-let store, device, cloud = null, drive = null, tab = 'today', currentCollection = 'tasks';
+let store, device, cloud = null, drive = null, driveToken = null, tab = 'today', currentCollection = 'tasks';
 
 // ---------- tiny DOM helper (text is always set as text, never as HTML) ----------
 function h(tag, attrs = {}, ...kids) {
@@ -54,7 +54,8 @@ async function start() {
   await connectCloud();
   if (CFG.googleClientId) {
     const s = h('script', { src: 'https://accounts.google.com/gsi/client', async: true }); document.head.append(s);
-    drive = new GoogleDriveBackup({ getToken: googleTokenGetter(CFG.googleClientId) });
+    driveToken = googleTokenGetter(CFG.googleClientId);
+    drive = new GoogleDriveBackup({ getToken: driveToken });
   }
   store.onChange(() => { updateApprovalCount(); if (!syncing) scheduleSync(); });
   window.addEventListener('online', () => scheduleSync(0));
@@ -90,6 +91,7 @@ async function runSync({ fromTap = false } = {}) {
   const mode = await syncMode();
   if (!mode || syncing) return;
   if (!navigator.onLine) return setStatus('Offline: saved on this device', 'warn');
+  if (mode === 'drive' && !fromTap && !driveToken.hasToken()) return setStatus('Tap Sync now in Settings', 'warn');
   syncing = true;
   try {
     setStatus('Syncing…');
@@ -317,7 +319,11 @@ async function backupCard() {
   const listBox = h('div', {});
   c.append(h('div', { class: 'row' },
     h('button', { class: 'btn', onclick: async () => {
-      try { const r = await runSync({ fromTap: true }); if (r) toast(`In step: ${r.records} records, ${r.files} files`); render(); } catch (e) { toast(e.message, 6000); } } }, 'Sync now'),
+      try {
+        const r = await runSync({ fromTap: true });
+        if (r) { toast(`In step: ${r.records} records, ${r.files} files`); if (days(await store.meta('lastBackup')) >= 1) await backupNow().catch(() => {}); }
+        render();
+      } catch (e) { toast(e.message, 8000); } } }, 'Sync now'),
     h('button', { class: 'btn alt', onclick: async () => { try { await backupNow(); toast('Backup saved to Google Drive'); render(); } catch (e) { toast(e.message); } } }, 'Back up now'),
     h('button', { class: 'btn alt', onclick: async () => {
       try {
@@ -348,7 +354,7 @@ async function backupNow() {
 async function maybeAutoBackup() {
   if (!drive || !(await store.secret('backupPass'))) return;
   if (days(await store.meta('lastBackup')) < 1) return;
-  setTimeout(() => backupNow().then(() => toast('Daily backup saved to Google Drive')).catch(() => {}), 8000);
+  setTimeout(() => driveToken.hasToken() && backupNow().then(() => toast('Daily backup saved to Google Drive')).catch(() => {}), 8000);
 }
 
 async function restoreFromDrive(f) {
